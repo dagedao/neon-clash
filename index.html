@@ -1,0 +1,877 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Neon Clash — Two-Player Fighting Game</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: #070812; }
+  body {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif; color: #dfe6ff;
+    background: radial-gradient(1200px 700px at 50% -10%, #1b1440 0%, #070812 60%);
+    overflow: hidden;
+  }
+  #wrap { width: min(960px, 100vw); }
+  canvas {
+    display: block; width: 100%; height: auto; aspect-ratio: 16 / 9;
+    background: #0a0d24; border-radius: 10px;
+    box-shadow: 0 0 0 1px #2a2f5e, 0 0 42px rgba(64, 120, 255, .35), 0 18px 60px rgba(0,0,0,.6);
+    image-rendering: auto;
+  }
+  #hint {
+    margin-top: 10px; text-align: center; font-size: 13px; color: #8b93b8;
+    letter-spacing: .02em; line-height: 1.6;
+  }
+  #hint b { color: #c9d2ff; }
+  kbd {
+    background: #1c2142; border: 1px solid #3a4170; border-bottom-width: 2px;
+    border-radius: 4px; padding: 1px 6px; font-family: inherit; font-size: 12px; color: #e8ecff;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="960" height="540"></canvas>
+  <div id="hint">
+    <b>P1 (VOLT)</b> &nbsp;<kbd>A</kbd><kbd>D</kbd> move &nbsp;<kbd>W</kbd> jump &nbsp;<kbd>S</kbd> block &nbsp;<kbd>F</kbd> punch &nbsp;<kbd>G</kbd> kick &nbsp;<kbd>Q</kbd> fireball<br>
+    <b>P2 (EMBER)</b> &nbsp;<kbd>&larr;</kbd><kbd>&rarr;</kbd> move &nbsp;<kbd>&uarr;</kbd> jump &nbsp;<kbd>&darr;</kbd> block &nbsp;<kbd>,</kbd> punch &nbsp;<kbd>.</kbd> kick &nbsp;<kbd>/</kbd> fireball<br>
+    <kbd>Enter</kbd> start &nbsp;&middot;&nbsp; <kbd>1</kbd> vs CPU &nbsp;<kbd>2</kbd> two players &nbsp;&middot;&nbsp; best of 3 rounds, 60 seconds
+  </div>
+</div>
+<script>
+"use strict";
+/* ============================================================
+   NEON CLASH — a two-player fighting game in one HTML file.
+   Canvas 960x540. No external assets. Written for make.fun.
+   ============================================================ */
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = 960, H = 540;
+const GROUND_Y = 452;
+const GRAVITY = 0.9;
+const ROUND_TIME = 60;
+
+/* ---------------- audio (tiny synth blips, best-effort) ---------------- */
+let AC = null;
+function beep(freq, dur, type, vol) {
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    if (AC.state === "suspended") AC.resume();
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = type || "square"; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol || 0.05, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime + dur);
+    o.connect(g); g.connect(AC.destination);
+    o.start(); o.stop(AC.currentTime + dur);
+  } catch (e) { /* audio is optional */ }
+}
+
+/* ---------------- input ---------------- */
+const keys = {};
+const pressed = {}; // edge-triggered, consumed by update
+const PREVENT = ["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"," ","Spacebar"];
+window.addEventListener("keydown", (e) => {
+  if (PREVENT.indexOf(e.key) >= 0) e.preventDefault();
+  if (!keys[e.key]) pressed[e.key] = true;
+  keys[e.key] = true;
+});
+window.addEventListener("keyup", (e) => { keys[e.key] = false; });
+function hit(...ks) { return ks.some(k => pressed[k]); }
+function down(...ks) { return ks.some(k => keys[k]); }
+canvas.addEventListener("click", onClick);
+canvas.addEventListener("mousemove", (e) => { mouse.x = e.offsetX * (W / canvas.clientWidth); mouse.y = e.offsetY * (H / canvas.clientHeight); });
+const mouse = { x: -1, y: -1 };
+
+/* ---------------- fighters ---------------- */
+function makeFighter(id, name, x, facing, color, dark, glow) {
+  return {
+    id, name, x, y: GROUND_Y, vx: 0, vy: 0, facing,
+    color, dark, glow,
+    hp: 100, hpGhost: 100, rounds: 0,
+    state: "idle", stateT: 0, onGround: true,
+    hasHit: false, fireCd: 0, fireCdMax: 180, // 3s at 60fps
+    walkPhase: 0, flash: 0, blockStun: 0,
+    aiT: 0, aiPlan: "idle",
+  };
+}
+const P1 = makeFighter(1, "VOLT", 300, 1, "#2ee6ff", "#0d2b4a", "#35f0ff");
+const P2 = makeFighter(2, "EMBER", 660, -1, "#ff8a2a", "#4a150d", "#ffb347");
+
+const PUNCH = { dmg: 6,  range: 62,  dur: 14, hitAt: 5,  kb: 3.0, shake: 2, snd: 220 };
+const KICK  = { dmg: 10, range: 82,  dur: 22, hitAt: 9,  kb: 6.5, shake: 6, snd: 150 };
+const FIRE  = { dmg: 8,  range: 0,   dur: 18, hitAt: 10, kb: 4.0, shake: 4, snd: 330 };
+
+/* ---------------- game state ---------------- */
+const game = {
+  phase: "menu",          // menu | intro | fight | roundEnd | matchEnd
+  mode: "cpu",            // "cpu" | "2p"
+  menuSel: 0,             // 0 = vs CPU, 1 = 2 players
+  round: 1,
+  timer: ROUND_TIME,
+  timerFrames: 0,
+  phaseT: 0,
+  winner: null,           // fighter who won the round/match
+  roundMsg: "",
+  shake: 0,
+  time: 0,
+};
+let particles = [];
+let fireballs = [];
+let floaters = []; // floating damage numbers
+let buildings = [];
+let stars = [];
+initSkyline();
+
+function initSkyline() {
+  // deterministic skyline so screenshots are stable
+  let seed = 1337;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  stars = [];
+  for (let i = 0; i < 90; i++) stars.push({ x: rnd() * W, y: rnd() * 200, r: rnd() * 1.4 + 0.4, tw: rnd() * 6.28 });
+  buildings = [];
+  let x = -10;
+  while (x < W + 40) {
+    const bw = 46 + rnd() * 90, bh = 90 + rnd() * 190;
+    const wins = [];
+    const cols = Math.floor(bw / 18), rows = Math.floor(bh / 24);
+    for (let c = 0; c < cols; c++) for (let r = 0; r < rows; r++)
+      if (rnd() < 0.42) wins.push({ cx: c, cy: r, warm: rnd() < 0.6, lit: rnd() });
+    buildings.push({ x, w: bw, h: bh, wins, antenna: rnd() < 0.3, hue: rnd() });
+    x += bw + 4 + rnd() * 18;
+  }
+}
+
+/* ---------------- helpers ---------------- */
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function spawnSparks(x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = (Math.random() * 0.7 + 0.3) * (speed || 5);
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 1, life: 14 + Math.random() * 12, max: 26, color, size: 2 + Math.random() * 3, grav: 0.25 });
+  }
+}
+function spawnDust(x, y, n) {
+  for (let i = 0; i < n; i++)
+    particles.push({ x: x + (Math.random() - 0.5) * 26, y: y - 2, vx: (Math.random() - 0.5) * 2.4, vy: -Math.random() * 1.2, life: 18 + Math.random() * 10, max: 28, color: "#b9a98c", size: 3 + Math.random() * 4, grav: 0.02 });
+}
+function addFloater(x, y, text, color) {
+  floaters.push({ x, y, text, color, life: 40 });
+}
+function bodyBox(f) { return { x: f.x - 26, y: f.y - 118, w: 52, h: 118 }; }
+function attackBox(f, atk) {
+  const reach = atk.range;
+  return { x: f.facing > 0 ? f.x + 10 : f.x - 10 - reach, y: f.y - 96, w: reach, h: 56 };
+}
+function boxesOverlap(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+/* ---------------- combat ---------------- */
+function startAttack(f, atk, kind) {
+  if (f.state === "punch" || f.state === "kick" || f.state === "fire") return;
+  if (!f.onGround) return;
+  f.state = kind; f.stateT = 0; f.hasHit = false; f.atk = atk;
+  if (kind === "fire") {
+    f.fireCd = f.fireCdMax;
+    beep(520, 0.12, "sawtooth", 0.04);
+  }
+}
+function applyHit(att, def, atk, isFireball) {
+  const blocked = def.state === "block" && def.onGround;
+  let dmg = atk.dmg;
+  if (blocked) dmg = Math.max(1, Math.round(atk.dmg * 0.15));
+  def.hp = Math.max(0, def.hp - dmg);
+  const dir = att.facing;
+  if (blocked) {
+    def.vx = dir * atk.kb * 0.35;
+    spawnSparks(def.x + dir * 24, def.y - 70, "#9fd8ff", 6, 3);
+    beep(180, 0.06, "square", 0.03);
+  } else {
+    def.vx = dir * atk.kb;
+    def.vy = -1.2;
+    def.state = "hit"; def.stateT = 0; def.flash = 8;
+    spawnSparks(def.x - dir * 10, def.y - 72, att.glow, atk.dmg >= 10 ? 18 : 11, atk.dmg >= 10 ? 7 : 5);
+    addFloater(def.x, def.y - 132, "-" + dmg, blocked ? "#9fd8ff" : "#ffffff");
+    game.shake = Math.max(game.shake, atk.shake);
+    beep(atk.snd, 0.1, "square", 0.06);
+    if (atk.dmg >= 10) beep(90, 0.16, "sawtooth", 0.07);
+  }
+  if (def.hp <= 0) endRound(att);
+}
+function launchFireball(f) {
+  fireballs.push({ x: f.x + f.facing * 34, y: f.y - 72, vx: f.facing * 7.5, owner: f, life: 150, r: 13 });
+  spawnSparks(f.x + f.facing * 34, f.y - 72, f.glow, 8, 3);
+}
+function endRound(winner) {
+  if (game.phase !== "fight") return;
+  game.phase = "roundEnd";
+  game.phaseT = 0;
+  game.winner = winner;
+  winner.rounds++;
+  const loser = winner === P1 ? P2 : P1;
+  loser.state = "ko"; loser.stateT = 0; loser.hp = 0;
+  winner.state = "win"; winner.stateT = 0;
+  game.roundMsg = "K.O.!";
+  game.shake = 10;
+  beep(140, 0.4, "sawtooth", 0.08);
+  beep(70, 0.6, "sawtooth", 0.08);
+  spawnSparks(loser.x, loser.y - 70, "#ffffff", 26, 8);
+}
+function timeoutRound() {
+  if (game.phase !== "fight") return;
+  game.phase = "roundEnd";
+  game.phaseT = 0;
+  game.roundMsg = "TIME UP!";
+  if (P1.hp === P2.hp) { game.winner = null; }
+  else {
+    game.winner = P1.hp > P2.hp ? P1 : P2;
+    game.winner.rounds++;
+    const loser = game.winner === P1 ? P2 : P1;
+    loser.state = "ko"; loser.stateT = 0;
+    game.winner.state = "win"; game.winner.stateT = 0;
+  }
+  beep(220, 0.3, "square", 0.06);
+}
+function startRound() {
+  for (const f of [P1, P2]) {
+    f.hp = 100; f.hpGhost = 100; f.state = "idle"; f.stateT = 0;
+    f.vx = 0; f.vy = 0; f.fireCd = 0; f.hasHit = false;
+  }
+  P1.x = 300; P1.y = GROUND_Y; P1.facing = 1;
+  P2.x = 660; P2.y = GROUND_Y; P2.facing = -1;
+  fireballs = []; particles = []; floaters = [];
+  game.timer = ROUND_TIME; game.timerFrames = 0;
+  game.phase = "intro"; game.phaseT = 0; game.winner = null;
+  game.roundMsg = "ROUND " + game.round;
+}
+function startMatch(mode) {
+  game.mode = mode;
+  P1.rounds = 0; P2.rounds = 0; game.round = 1;
+  startRound();
+}
+function nextAfterRound() {
+  if (game.winner && game.winner.rounds >= 2) {
+    game.phase = "matchEnd"; game.phaseT = 0;
+    return;
+  }
+  game.round++;
+  startRound();
+}
+
+/* ---------------- per-fighter update ---------------- */
+function controlFighter(f, other, ctl) {
+  // ctl: {left,right,jump,block,punch,kick,fire} as key arrays
+  if (f.state === "ko" || f.state === "win") return;
+  if (f.state === "hit") { if (f.stateT > 12) { f.state = "idle"; f.stateT = 0; } return; }
+  if (f.state === "punch" || f.state === "kick" || f.state === "fire") {
+    const atk = f.atk;
+    if (f.stateT === atk.hitAt && f.state !== "fire") {
+      if (!f.hasHit && boxesOverlap(attackBox(f, atk), bodyBox(other))) {
+        f.hasHit = true; applyHit(f, other, atk, false);
+      }
+    }
+    if (f.state === "fire" && f.stateT === atk.hitAt && !f.hasHit) {
+      f.hasHit = true; launchFireball(f);
+    }
+    if (f.stateT >= atk.dur) { f.state = "idle"; f.stateT = 0; }
+    return;
+  }
+  // blocking
+  if (down(...ctl.block) && f.onGround) {
+    if (f.state !== "block") { f.state = "block"; f.stateT = 0; }
+    f.vx *= 0.6;
+    return;
+  }
+  if (f.state === "block") { f.state = "idle"; f.stateT = 0; }
+  // attacks
+  if (hit(...ctl.punch)) { startAttack(f, PUNCH, "punch"); return; }
+  if (hit(...ctl.kick)) { startAttack(f, KICK, "kick"); return; }
+  if (hit(...ctl.fire) && f.fireCd <= 0) { startAttack(f, FIRE, "fire"); return; }
+  // jump
+  if (hit(...ctl.jump) && f.onGround) {
+    f.vy = -15.5; f.onGround = false; f.state = "jump"; f.stateT = 0;
+    spawnDust(f.x, f.y, 5);
+    beep(300, 0.05, "sine", 0.02);
+    return;
+  }
+  // move
+  const speed = 3.4;
+  let mv = 0;
+  if (down(...ctl.left)) mv -= 1;
+  if (down(...ctl.right)) mv += 1;
+  if (mv !== 0) {
+    f.vx = mv * speed;
+    f.facing = mv;
+    if (f.onGround) {
+      f.state = "walk"; f.walkPhase += 0.22;
+      if (Math.random() < 0.06) spawnDust(f.x, f.y, 1);
+    }
+  } else {
+    f.vx *= 0.7;
+    if (f.onGround && f.state === "walk") { f.state = "idle"; f.stateT = 0; }
+  }
+}
+const CTL1 = { left: ["a", "A"], right: ["d", "D"], jump: ["w", "W"], block: ["s", "S"], punch: ["f", "F"], kick: ["g", "G"], fire: ["q", "Q"] };
+const CTL2 = { left: ["ArrowLeft"], right: ["ArrowRight"], jump: ["ArrowUp"], block: ["ArrowDown"], punch: [","], kick: ["."], fire: ["/"] };
+
+function aiControl(f, other) {
+  // Simple CPU: approach, strike in range, block sometimes, fireball at range.
+  f.aiT--;
+  const dist = Math.abs(other.x - f.x);
+  const dirTo = other.x > f.x ? 1 : -1;
+  if (f.aiT <= 0) {
+    const r = Math.random();
+    if (dist > 260) f.aiPlan = r < 0.55 ? "approach" : (f.fireCd <= 0 ? "fireball" : "approach");
+    else if (dist > 90) f.aiPlan = r < 0.7 ? "approach" : "wait";
+    else f.aiPlan = r < 0.45 ? "punch" : r < 0.75 ? "kick" : (r < 0.88 ? "block" : "retreat");
+    if (other.state === "punch" || other.state === "kick") f.aiPlan = Math.random() < 0.4 ? "block" : f.aiPlan;
+    if (other.state === "fire" && dist < 200 && Math.random() < 0.5) f.aiPlan = "jump";
+    f.aiT = 18 + Math.random() * 30;
+  }
+  const plan = f.aiPlan;
+  if (f.state === "hit" || f.state === "ko") return;
+  if (f.state === "punch" || f.state === "kick" || f.state === "fire") return;
+  if (plan === "block") {
+    if (f.onGround) { if (f.state !== "block") { f.state = "block"; f.stateT = 0; } f.vx *= 0.6; }
+    return;
+  }
+  if (f.state === "block") { f.state = "idle"; f.stateT = 0; }
+  if (plan === "punch" && dist < 95) { startAttack(f, PUNCH, "punch"); return; }
+  if (plan === "kick" && dist < 115) { startAttack(f, KICK, "kick"); return; }
+  if (plan === "fireball" && f.fireCd <= 0 && f.onGround) { startAttack(f, FIRE, "fire"); return; }
+  if (plan === "jump" && f.onGround) { f.vy = -15.5; f.onGround = false; f.state = "jump"; f.stateT = 0; spawnDust(f.x, f.y, 5); return; }
+  if (plan === "approach" || plan === "wait") {
+    if (dist > 70) { f.vx = dirTo * 3.2; f.facing = dirTo; if (f.onGround) { f.state = "walk"; f.walkPhase += 0.22; } }
+    else f.vx *= 0.7;
+    return;
+  }
+  if (plan === "retreat") { f.vx = -dirTo * 3.0; f.facing = dirTo; if (f.onGround) { f.state = "walk"; f.walkPhase += 0.22; } }
+}
+
+function physics(f, other) {
+  f.stateT++;
+  if (f.fireCd > 0) f.fireCd--;
+  if (f.flash > 0) f.flash--;
+  f.vy += GRAVITY;
+  f.x += f.vx;
+  f.y += f.vy;
+  if (f.y >= GROUND_Y) {
+    if (!f.onGround && f.vy > 6) spawnDust(f.x, GROUND_Y, 7);
+    f.y = GROUND_Y; f.vy = 0;
+    if (!f.onGround) { f.onGround = true; if (f.state === "jump") { f.state = "idle"; f.stateT = 0; } }
+  }
+  // keep fighters apart
+  const minDist = 52;
+  if (Math.abs(f.x - other.x) < minDist && Math.abs(f.y - other.y) < 120) {
+    const push = (minDist - Math.abs(f.x - other.x)) / 2;
+    const dir = f.x < other.x ? -1 : 1;
+    f.x += dir * push; other.x -= dir * push;
+  }
+  f.x = clamp(f.x, 40, W - 40);
+  // face the opponent while idle/walking
+  if ((f.state === "idle" || f.state === "walk" || f.state === "block") && f.onGround)
+    f.facing = other.x > f.x ? 1 : -1;
+  // ghost health bar catches up
+  if (f.hpGhost > f.hp) f.hpGhost = Math.max(f.hp, f.hpGhost - 0.35);
+}
+
+function updateFireballs() {
+  for (let i = fireballs.length - 1; i >= 0; i--) {
+    const b = fireballs[i];
+    b.x += b.vx; b.life--;
+    if (Math.random() < 0.6) particles.push({ x: b.x - b.vx, y: b.y + (Math.random() - 0.5) * 14, vx: -b.vx * 0.1, vy: (Math.random() - 0.5), life: 12, max: 12, color: b.owner.glow, size: 2.5, grav: 0 });
+    const target = b.owner === P1 ? P2 : P1;
+    if (b.life <= 0 || b.x < -20 || b.x > W + 20) { fireballs.splice(i, 1); continue; }
+    const bb = { x: b.x - b.r, y: b.y - b.r, w: b.r * 2, h: b.r * 2 };
+    if (boxesOverlap(bb, bodyBox(target)) && target.state !== "ko") {
+      applyHit(b.owner, target, FIRE, true);
+      spawnSparks(b.x, b.y, b.owner.glow, 14, 6);
+      fireballs.splice(i, 1);
+    }
+  }
+}
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy; p.vy += p.grav; p.life--;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+  for (let i = floaters.length - 1; i >= 0; i--) {
+    const fl = floaters[i];
+    fl.y -= 1.1; fl.life--;
+    if (fl.life <= 0) floaters.splice(i, 1);
+  }
+}
+
+/* ---------------- update ---------------- */
+function update() {
+  game.time++;
+  game.phaseT++;
+  if (game.shake > 0) game.shake *= 0.86;
+
+  if (game.phase === "menu") {
+    if (hit("ArrowUp", "w", "W")) { game.menuSel = 0; beep(440, 0.05, "sine", 0.03); }
+    if (hit("ArrowDown", "s", "S")) { game.menuSel = 1; beep(440, 0.05, "sine", 0.03); }
+    if (hit("1")) startMatch("cpu");
+    if (hit("2")) startMatch("2p");
+    if (hit("Enter")) startMatch(game.menuSel === 0 ? "cpu" : "2p");
+    // idle animation on menu
+    P1.state = "idle"; P2.state = "idle";
+    P1.x = 300; P2.x = 660; P1.y = P2.y = GROUND_Y;
+    P1.facing = 1; P2.facing = -1; P1.stateT++; P2.stateT++;
+  } else if (game.phase === "intro") {
+    if (game.phaseT === 1) game.roundMsg = "ROUND " + game.round;
+    if (game.phaseT === 55) game.roundMsg = "FIGHT!";
+    if (game.phaseT > 85) { game.phase = "fight"; game.phaseT = 0; }
+    P1.stateT++; P2.stateT++;
+  } else if (game.phase === "fight") {
+    game.timerFrames++;
+    if (game.timerFrames % 60 === 0) {
+      game.timer--;
+      if (game.timer <= 0) { game.timer = 0; timeoutRound(); }
+    }
+    controlFighter(P1, P2, CTL1);
+    if (game.mode === "cpu") aiControl(P2, P1); else controlFighter(P2, P1, CTL2);
+    physics(P1, P2); physics(P2, P1);
+    updateFireballs();
+  } else if (game.phase === "roundEnd") {
+    P1.stateT++; P2.stateT++;
+    physics(P1, P2); physics(P2, P1);
+    updateFireballs();
+    if (game.phaseT > 130) nextAfterRound();
+  } else if (game.phase === "matchEnd") {
+    P1.stateT++; P2.stateT++;
+    if (hit("Enter", " ")) startMatch(game.mode);
+    if (hit("Escape")) { game.phase = "menu"; game.phaseT = 0; }
+  }
+  updateParticles();
+  for (const k in pressed) delete pressed[k];
+}
+
+/* ---------------- drawing ---------------- */
+function drawBackground() {
+  // dusk sky
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, "#0b1030"); sky.addColorStop(0.45, "#2b1a5e");
+  sky.addColorStop(0.72, "#7a2d63"); sky.addColorStop(1, "#ff7a4d");
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+  // stars
+  for (const s of stars) {
+    ctx.globalAlpha = 0.35 + 0.4 * Math.abs(Math.sin(game.time * 0.02 + s.tw));
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(s.x, s.y, s.r, s.r);
+  }
+  ctx.globalAlpha = 1;
+  // moon
+  ctx.fillStyle = "#ffe9b8";
+  ctx.beginPath(); ctx.arc(812, 84, 34, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "rgba(255,233,184,.25)";
+  ctx.beginPath(); ctx.arc(812, 84, 46, 0, Math.PI * 2); ctx.fill();
+  // skyline (two layers)
+  for (const pass of [0, 1]) {
+    for (const b of buildings) {
+      const top = GROUND_Y - 40 - b.h * (pass === 0 ? 0.55 : 1);
+      const hgt = b.h * (pass === 0 ? 0.55 : 1) + 40;
+      ctx.fillStyle = pass === 0 ? "#141636" : "#0a0b22";
+      ctx.fillRect(b.x, top, b.w, hgt);
+      if (b.antenna && pass === 1) {
+        ctx.fillRect(b.x + b.w / 2 - 1, top - 22, 2, 22);
+        ctx.fillStyle = (Math.floor(game.time / 30) % 2 === 0) ? "#ff4040" : "#701818";
+        ctx.beginPath(); ctx.arc(b.x + b.w / 2, top - 24, 3, 0, Math.PI * 2); ctx.fill();
+      }
+      if (pass === 1) {
+        for (const wn of b.wins) {
+          const wx = b.x + 5 + wn.cx * 18, wy = top + 8 + wn.cy * 24;
+          if (wy + 12 > GROUND_Y) continue;
+          const flicker = 0.75 + 0.25 * Math.sin(game.time * 0.03 + wn.lit * 20);
+          ctx.globalAlpha = 0.85 * flicker;
+          ctx.fillStyle = wn.warm ? "#ffd27a" : "#7ae8ff";
+          ctx.fillRect(wx, wy, 10, 13);
+        }
+        ctx.globalAlpha = 1;
+      }
+    }
+  }
+  // neon sign
+  ctx.save();
+  ctx.shadowColor = "#ff2e88"; ctx.shadowBlur = 18;
+  ctx.fillStyle = "#ff5ea8";
+  ctx.font = "bold 26px 'Segoe UI', Arial, sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("NEON", 52, 168);
+  ctx.shadowColor = "#2ee6ff";
+  ctx.fillStyle = "#5ff2ff";
+  ctx.fillText("CLASH", 52, 196);
+  ctx.restore();
+  // street
+  const street = ctx.createLinearGradient(0, GROUND_Y, 0, H);
+  street.addColorStop(0, "#232347"); street.addColorStop(1, "#0c0d1f");
+  ctx.fillStyle = street; ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+  ctx.fillStyle = "rgba(255,255,255,.08)";
+  ctx.fillRect(0, GROUND_Y, W, 2);
+  // wet reflections
+  ctx.globalAlpha = 0.10;
+  ctx.fillStyle = "#ff5ea8"; ctx.fillRect(52, GROUND_Y + 8, 120, 26);
+  ctx.fillStyle = "#2ee6ff"; ctx.fillRect(700, GROUND_Y + 12, 180, 20);
+  ctx.globalAlpha = 1;
+  // center line dashes
+  ctx.fillStyle = "rgba(255,214,90,.35)";
+  for (let x = 20; x < W; x += 70) ctx.fillRect(x, GROUND_Y + 46, 34, 4);
+}
+
+function drawFighter(f) {
+  const x = f.x, y = f.y;
+  const s = f.state, t = f.stateT;
+  const c = f.color, d = f.dark;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(f.facing, 1);
+
+  const bob = (s === "idle") ? Math.sin((game.time + f.id * 40) * 0.06) * 2 : 0;
+  const walkSwing = (s === "walk") ? Math.sin(f.walkPhase) * 10 : 0;
+  const lean = s === "hit" ? -0.22 : s === "block" ? 0.08 : s === "punch" ? 0.12 : s === "kick" ? 0.18 : 0;
+  const crouch = s === "block" ? 10 : s === "walk" ? 2 : 0;
+
+  if (s === "ko") {
+    // lying flat
+    ctx.rotate(-Math.PI / 2 * 0.94);
+    ctx.translate(6, 26);
+    drawBody(f, 0, 0, 0, c, d, true);
+    ctx.restore();
+    return;
+  }
+
+  ctx.translate(0, -crouch + bob * 0.4);
+  ctx.rotate(lean);
+
+  const flash = f.flash > 0;
+  const bodyCol = flash ? "#ffffff" : d;
+  const accent = flash ? "#ffffff" : c;
+
+  // shadow is drawn separately (not flipped) — see below
+  drawBody(f, walkSwing, s, t, bodyCol, accent, false);
+  ctx.restore();
+
+  // ground shadow
+  ctx.save();
+  ctx.globalAlpha = 0.35;
+  ctx.fillStyle = "#000000";
+  ctx.beginPath(); ctx.ellipse(x, GROUND_Y + 6, 34, 6, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+
+  // fighter tag (screen space, never mirrored)
+  ctx.save();
+  ctx.fillStyle = accent;
+  ctx.font = "bold 12px Arial, sans-serif"; ctx.textAlign = "center";
+  ctx.fillText(f.id === 1 ? "P1" : "P2", x, y - 140);
+  ctx.restore();
+}
+
+function drawBody(f, walkSwing, s, t, bodyCol, accent, lying) {
+  // legs
+  ctx.strokeStyle = bodyCol; ctx.lineCap = "round";
+  ctx.lineWidth = 9;
+  let legA = walkSwing, legB = -walkSwing;
+  if (s === "jump") { legA = 14; legB = -18; }
+  if (s === "kick") { legA = 4; legB = 0; }
+  if (s === "block") { legA = 8; legB = -6; }
+  ctx.beginPath(); ctx.moveTo(-4, -58); ctx.lineTo(-8 + legA * 0.4, -4); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(6, -58); ctx.lineTo(10 + legB * 0.4, -4); ctx.stroke();
+  // shoes
+  ctx.fillStyle = accent;
+  ctx.beginPath(); ctx.ellipse(-8 + legA * 0.4, -3, 8, 4, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(10 + legB * 0.4, -3, 8, 4, 0, 0, Math.PI * 2); ctx.fill();
+
+  // kicking leg (extended)
+  if (s === "kick") {
+    const ext = Math.min(1, t / 6) * 62;
+    ctx.strokeStyle = bodyCol; ctx.lineWidth = 10;
+    ctx.beginPath(); ctx.moveTo(6, -58); ctx.lineTo(10 + ext, -66); ctx.stroke();
+    ctx.fillStyle = accent;
+    ctx.beginPath(); ctx.ellipse(12 + ext, -66, 9, 5, 0, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // torso
+  ctx.fillStyle = bodyCol;
+  rr(-15, -104, 32, 50, 9); ctx.fill();
+  // chest stripe / belt
+  ctx.fillStyle = accent;
+  ctx.fillRect(-15, -64, 32, 5);
+  ctx.fillStyle = "rgba(255,255,255,.25)";
+  ctx.fillRect(-15, -104, 6, 50);
+
+  // back arm
+  ctx.strokeStyle = bodyCol; ctx.lineWidth = 8;
+  ctx.beginPath(); ctx.moveTo(-8, -96); ctx.lineTo(-22, -70 + walkSwing * 0.3); ctx.stroke();
+  // head
+  ctx.fillStyle = "#f2c9a0";
+  ctx.beginPath(); ctx.arc(4, -118, 13, 0, Math.PI * 2); ctx.fill();
+  // headband + hair
+  ctx.fillStyle = accent;
+  ctx.fillRect(-9, -128, 26, 5);
+  ctx.beginPath(); ctx.moveTo(14, -126); ctx.lineTo(26, -118 + Math.sin(game.time * 0.1 + f.id) * 3); ctx.lineTo(14, -122); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = bodyCol;
+  ctx.beginPath(); ctx.arc(2, -122, 12, Math.PI, Math.PI * 2); ctx.fill();
+  // eye
+  ctx.fillStyle = "#111";
+  ctx.beginPath(); ctx.arc(11, -119, 2, 0, Math.PI * 2); ctx.fill();
+
+  // front arm — punch / fire / block / idle
+  ctx.strokeStyle = bodyCol; ctx.lineWidth = 8;
+  if (s === "punch") {
+    const ext = Math.min(1, t / 4) * 46;
+    ctx.beginPath(); ctx.moveTo(10, -96); ctx.lineTo(12 + ext, -92); ctx.stroke();
+    ctx.fillStyle = accent;
+    ctx.beginPath(); ctx.arc(14 + ext, -92, 7, 0, Math.PI * 2); ctx.fill();
+  } else if (s === "fire") {
+    const ext = Math.min(1, t / 5) * 30;
+    ctx.beginPath(); ctx.moveTo(10, -96); ctx.lineTo(12 + ext, -84); ctx.stroke();
+    ctx.save();
+    ctx.shadowColor = f.glow; ctx.shadowBlur = 16;
+    ctx.fillStyle = f.glow;
+    ctx.beginPath(); ctx.arc(16 + ext, -84, 8, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  } else if (s === "block") {
+    ctx.beginPath(); ctx.moveTo(10, -96); ctx.lineTo(24, -78); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-6, -96); ctx.lineTo(20, -70); ctx.stroke();
+    ctx.save();
+    ctx.globalAlpha = 0.35 + 0.1 * Math.sin(game.time * 0.2);
+    ctx.strokeStyle = "#9fd8ff"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(26, -72, 16, -1.2, 1.2); ctx.stroke();
+    ctx.restore();
+  } else {
+    ctx.beginPath(); ctx.moveTo(10, -96); ctx.lineTo(22, -72 + walkSwing * 0.3); ctx.stroke();
+  }
+}
+
+function drawFireballs() {
+  for (const b of fireballs) {
+    ctx.save();
+    ctx.shadowColor = b.owner.glow; ctx.shadowBlur = 22;
+    const g = ctx.createRadialGradient(b.x, b.y, 1, b.x, b.y, b.r + 6);
+    g.addColorStop(0, "#ffffff");
+    g.addColorStop(0.35, b.owner.glow);
+    g.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r + 6, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+}
+function drawParticles() {
+  for (const p of particles) {
+    ctx.globalAlpha = clamp(p.life / p.max, 0, 1);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  for (const fl of floaters) {
+    ctx.globalAlpha = clamp(fl.life / 20, 0, 1);
+    ctx.fillStyle = fl.color;
+    ctx.font = "bold 20px Arial, sans-serif"; ctx.textAlign = "center";
+    ctx.fillText(fl.text, fl.x, fl.y);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawHUD() {
+  // top bars
+  const barW = 380, barH = 20, y = 22;
+  // P1 (left)
+  ctx.fillStyle = "rgba(0,0,0,.55)"; rr(28, y - 2, barW + 4, barH + 4, 6); ctx.fill();
+  ctx.fillStyle = "#3a0d0d"; rr(30, y, barW, barH, 5); ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,.75)"; rr(30, y, barW * (P1.hpGhost / 100), barH, 5); ctx.fill();
+  const g1 = ctx.createLinearGradient(30, 0, 30 + barW, 0);
+  g1.addColorStop(0, "#ffe14d"); g1.addColorStop(1, "#2ee6ff");
+  ctx.fillStyle = g1; rr(30, y, barW * (P1.hp / 100), barH, 5); ctx.fill();
+  // P2 (right)
+  ctx.fillStyle = "rgba(0,0,0,.55)"; rr(W - 32 - barW, y - 2, barW + 4, barH + 4, 6); ctx.fill();
+  ctx.fillStyle = "#3a0d0d"; rr(W - 30 - barW, y, barW, barH, 5); ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,.75)"; rr(W - 30 - barW * (P2.hpGhost / 100), y, barW * (P2.hpGhost / 100), barH, 5); ctx.fill();
+  const g2 = ctx.createLinearGradient(W - 30 - barW, 0, W - 30, 0);
+  g2.addColorStop(0, "#ff8a2a"); g2.addColorStop(1, "#ff3d5e");
+  ctx.fillStyle = g2; rr(W - 30 - barW * (P2.hp / 100), y, barW * (P2.hp / 100), barH, 5); ctx.fill();
+  // names
+  ctx.font = "bold 15px Arial, sans-serif"; ctx.textAlign = "left";
+  ctx.fillStyle = "#5ff2ff"; ctx.fillText("P1 · VOLT", 30, y + 38);
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#ffb347"; ctx.fillText("EMBER · P2", W - 30, y + 38);
+  // timer
+  ctx.fillStyle = "rgba(0,0,0,.55)";
+  ctx.beginPath(); ctx.arc(W / 2, y + 12, 26, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#ffd64d"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(W / 2, y + 12, 26, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = game.timer <= 10 ? "#ff5a5a" : "#ffffff";
+  ctx.font = "bold 26px Arial, sans-serif"; ctx.textAlign = "center";
+  ctx.fillText(String(game.timer), W / 2, y + 21);
+  // round pips
+  for (let i = 0; i < 2; i++) {
+    ctx.fillStyle = i < P1.rounds ? "#2ee6ff" : "rgba(255,255,255,.18)";
+    ctx.beginPath(); ctx.arc(30 + 12 + i * 24, y + 56, 7, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = i < P2.rounds ? "#ff8a2a" : "rgba(255,255,255,.18)";
+    ctx.beginPath(); ctx.arc(W - 30 - 12 - i * 24, y + 56, 7, 0, Math.PI * 2); ctx.fill();
+  }
+  // fireball cooldown
+  for (const [f, bx] of [[P1, 30], [P2, W - 30 - 90]]) {
+    ctx.fillStyle = "rgba(0,0,0,.45)"; rr(bx, y + 68, 90, 12, 6); ctx.fill();
+    const frac = 1 - f.fireCd / f.fireCdMax;
+    ctx.fillStyle = f.fireCd <= 0 ? f.glow : "rgba(255,255,255,.35)";
+    rr(bx, y + 68, 90 * frac, 12, 6); ctx.fill();
+    ctx.fillStyle = "#dfe6ff"; ctx.font = "10px Arial, sans-serif"; ctx.textAlign = "left";
+    ctx.fillText(f.fireCd <= 0 ? "FIREBALL READY" : "FIREBALL…", bx + 2, y + 77);
+  }
+  // mode tag
+  ctx.fillStyle = "rgba(255,255,255,.45)"; ctx.font = "11px Arial, sans-serif"; ctx.textAlign = "center";
+  ctx.fillText(game.mode === "cpu" ? "VS CPU" : "2 PLAYERS", W / 2, y + 62);
+}
+
+function bigText(text, sub, color) {
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.shadowColor = color; ctx.shadowBlur = 30;
+  ctx.fillStyle = color;
+  ctx.font = "bold 84px 'Segoe UI', Arial, sans-serif";
+  ctx.fillText(text, W / 2, H / 2 - 10);
+  ctx.restore();
+  if (sub) {
+    ctx.fillStyle = "#ffffff"; ctx.font = "bold 22px Arial, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(sub, W / 2, H / 2 + 34);
+  }
+}
+
+function drawMenu() {
+  // dim the arena
+  ctx.fillStyle = "rgba(4,6,20,.55)"; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.save();
+  ctx.shadowColor = "#ff2e88"; ctx.shadowBlur = 34;
+  ctx.fillStyle = "#ff5ea8";
+  ctx.font = "bold 92px 'Segoe UI', Arial, sans-serif";
+  ctx.fillText("NEON", W / 2, 168);
+  ctx.shadowColor = "#2ee6ff";
+  ctx.fillStyle = "#5ff2ff";
+  ctx.fillText("CLASH", W / 2, 252);
+  ctx.restore();
+  ctx.fillStyle = "#dfe6ff"; ctx.font = "20px Arial, sans-serif";
+  ctx.fillText("A two-player fighting game — punches, kicks, fireballs. Best of 3.", W / 2, 300);
+  // options
+  const opts = ["1  ·  VS CPU", "2  ·  TWO PLAYERS"];
+  opts.forEach((o, i) => {
+    const yy = 356 + i * 52;
+    const sel = game.menuSel === i;
+    const hov = mouse.x > W / 2 - 190 && mouse.x < W / 2 + 190 && mouse.y > yy - 30 && mouse.y < yy + 12;
+    if (sel || hov) {
+      ctx.fillStyle = sel ? "rgba(46,230,255,.18)" : "rgba(255,255,255,.07)";
+      rr(W / 2 - 190, yy - 32, 380, 44, 8); ctx.fill();
+      ctx.strokeStyle = sel ? "#2ee6ff" : "rgba(255,255,255,.25)";
+      ctx.lineWidth = 2; rr(W / 2 - 190, yy - 32, 380, 44, 8); ctx.stroke();
+    }
+    ctx.fillStyle = sel ? "#ffffff" : "#aab3d6";
+    ctx.font = "bold 24px Arial, sans-serif";
+    ctx.fillText(o, W / 2, yy);
+  });
+  ctx.fillStyle = "#8b93b8"; ctx.font = "15px Arial, sans-serif";
+  ctx.fillText("Use ↑ ↓ to choose, Enter to start — or click an option.", W / 2, 486);
+}
+
+function onClick() {
+  if (game.phase !== "menu") return;
+  const opts = [356, 408];
+  for (let i = 0; i < 2; i++) {
+    if (mouse.x > W / 2 - 190 && mouse.x < W / 2 + 190 && mouse.y > opts[i] - 30 && mouse.y < opts[i] + 12) {
+      startMatch(i === 0 ? "cpu" : "2p");
+      return;
+    }
+  }
+}
+
+function draw() {
+  ctx.save();
+  if (game.shake > 0.4) ctx.translate((Math.random() - 0.5) * game.shake, (Math.random() - 0.5) * game.shake);
+  drawBackground();
+  drawFighter(P1);
+  drawFighter(P2);
+  drawFireballs();
+  drawParticles();
+  ctx.restore();
+  if (game.phase !== "menu") drawHUD();
+  if (game.phase === "menu") drawMenu();
+  if (game.phase === "intro") {
+    if (game.phaseT < 55) bigText("ROUND " + game.round, "", "#ffffff");
+    else bigText("FIGHT!", "", "#ffd64d");
+  }
+  if (game.phase === "roundEnd") {
+    if (game.roundMsg === "K.O.!") bigText("K.O.!", game.winner ? game.winner.name + " takes the round" : "", "#ff3d5e");
+    else bigText("TIME UP!", game.winner ? game.winner.name + " takes the round" : "Draw — replay the round", "#ffd64d");
+  }
+  if (game.phase === "matchEnd") {
+    ctx.fillStyle = "rgba(4,6,20,.6)"; ctx.fillRect(0, 0, W, H);
+    bigText(game.winner.name + " WINS!", "Enter — rematch    ·    Esc — menu", "#ffd64d");
+  }
+}
+
+/* ---------------- deterministic screenshot scenes ---------------- */
+function setupShot(mode) {
+  if (mode === "menu") {
+    game.phase = "menu"; game.menuSel = 1; game.phaseT = 0;
+    P1.x = 300; P2.x = 660; P1.y = P2.y = GROUND_Y; P1.facing = 1; P2.facing = -1;
+    P1.state = "idle"; P2.state = "idle";
+  } else if (mode === "fight") {
+    startMatch("2p");
+    game.phase = "fight"; game.phaseT = 0;
+    P1.hp = 62; P2.hp = 74; P1.hpGhost = 62; P2.hpGhost = 74;
+    game.timer = 42;
+    P1.x = 420; P2.x = 520; P1.y = P2.y = GROUND_Y;
+    P1.facing = 1; P2.facing = -1;
+    P1.state = "punch"; P1.stateT = 6; P1.atk = PUNCH; P1.hasHit = false;
+    P2.state = "hit"; P2.stateT = 2; P2.flash = 6;
+    fireballs = [{ x: 600, y: GROUND_Y - 72, vx: 7.5, owner: P1, life: 120, r: 13 }];
+    spawnSparks(512, GROUND_Y - 72, "#35f0ff", 14, 6);
+    spawnDust(420, GROUND_Y, 4);
+  } else if (mode === "ko") {
+    startMatch("2p");
+    game.phase = "roundEnd"; game.phaseT = 40;
+    game.roundMsg = "K.O.!";
+    P1.rounds = 1;
+    P1.hp = 55; P1.hpGhost = 55; P2.hp = 0; P2.hpGhost = 0;
+    game.timer = 31;
+    P1.x = 430; P2.x = 540; P1.y = P2.y = GROUND_Y;
+    P1.facing = 1; P2.facing = -1;
+    P1.state = "win"; P1.stateT = 30;
+    P2.state = "ko"; P2.stateT = 30;
+    game.winner = P1;
+    spawnSparks(540, GROUND_Y - 60, "#ffffff", 10, 4);
+  }
+}
+
+/* ---------------- main loop ---------------- */
+const params = new URLSearchParams(location.search);
+const shotMode = params.get("shot");
+if (shotMode) {
+  setupShot(shotMode);
+  // render a few frames, then signal readiness
+  let frames = 0;
+  const tick = () => {
+    draw();
+    if (++frames >= 3) { window.__shotReady = true; return; }
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+} else {
+  const loop = () => { update(); draw(); requestAnimationFrame(loop); };
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
